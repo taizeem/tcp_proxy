@@ -2,7 +2,10 @@ import socket
 
 import pytest
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, AsyncIterator, Awaitable, Callable
+from typing import Any
+
+from tcp_proxy.async_proxy import Proxy
 
 @pytest.fixture
 def unused_port() -> int:
@@ -60,3 +63,19 @@ def echo_server() -> Iterator[EchoServer]:
     server = EchoServer()
     yield server
     server.close()
+
+@pytest.fixture
+async def make_proxy() -> AsyncIterator[Callable[..., Awaitable[Proxy]]]:
+    """Factory that starts a proxy on a free port for a given backend address."""
+    proxies: list[Proxy] = []
+
+    async def start(backend_address: tuple[str, int], **options: Any) -> Proxy:
+        options.setdefault("connect_timeout", 2)
+        proxy = Proxy("127.0.0.1", 0, *backend_address, **options)
+        await proxy.start()
+        proxies.append(proxy)
+        return proxy
+
+    yield start
+    for proxy in proxies:
+        proxy.close()

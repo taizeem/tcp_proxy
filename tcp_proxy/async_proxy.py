@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import logging
 import time
 from collections.abc import Callable
@@ -140,31 +139,78 @@ async def handle_client(
         await close_writer(writer)
 
 
-async def start_proxy(
-    host: str,
-    port: int,
-    backend_host: str,
-    backend_port: int,
-    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
-    backlog: int = 128,
-) -> asyncio.Server:
-    """Bind, listen, and start accepting clients. Returns the running server."""
-    handler = functools.partial(
-        handle_client,
-        backend_host=backend_host,
-        backend_port=backend_port,
-        connect_timeout=connect_timeout,
-    )
-    server = await asyncio.start_server(handler, host, port, backlog=backlog)
-    for sock in server.sockets:
-        bound_host, bound_port = sock.getsockname()[:2]
-        logger.info("listening on %s:%d", bound_host, bound_port)
-    return server
+class Proxy:
+    """A TCP reverse proxy: accepts clients and relays each one to the backend."""
 
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        backend_host: str,
+        backend_port: int,
+        *,
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        backlog: int = 128,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._backend_host = backend_host
+        self._backend_port = backend_port
+        self._connect_timeout = connect_timeout
+        self._backlog = backlog
+        self._server: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
 
-async def run_forever(server: asyncio.Server) -> None:
-    """Serve until cancelled, then stop listening."""
-    try:
-        await server.serve_forever()
-    finally:
-        server.close()
+    async def start(self) -> None:
+        """Bind, listen, and start accepting clients."""
+        if self._server is not None:
+            raise RuntimeError("proxy already started")
+        self._server = await asyncio.start_server(
+            self._on_client, self._host, self._port, backlog=self._backlog
+        )
+        host, port = self.address
+        logger.info("listening on %s:%d", host, port)
+
+    @property
+    def address(self) -> tuple[str, int]:
+        """The bound address (useful when port 0 was requested)."""
+        host, port = self._require_server().sockets[0].getsockname()[:2]
+        return host, port
+
+    @property
+    def active_connections(self) -> int:
+        return len(self._tasks)
+
+    async def serve_forever(self) -> None:
+        await self._require_server().serve_forever()
+
+    def close(self) -> None:
+        """Stop accepting new connections. Existing connections are not touched."""
+        if self._server is not None:
+            self._server.close()
+
+    async def _on_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # asyncio runs this callback as its own task, one per accepted client.
+        task = asyncio.current_task()
+        assert task is not None
+        self._tasks.add(task)
+        try:
+            await handle_client(
+                reader,
+                writer,
+                self._backend_host,
+                self._backend_port,
+                self._connect_timeout,
+            )
+        except Exception:  # a bug while serving one client must not affect others
+            client = _format_addr(writer.get_extra_info("peername"))
+            logger.exception("unexpected error while serving %s", client)
+        finally:
+            self._tasks.discard(task)  # runs on success, failure and cancellation
+
+    def _require_server(self) -> asyncio.Server:
+        if self._server is None:
+            raise RuntimeError("proxy not started")
+        return self._server

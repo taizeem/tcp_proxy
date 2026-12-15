@@ -1,29 +1,17 @@
 import asyncio
 import contextlib
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 import pytest
 
-from tcp_proxy.async_proxy import open_backend, start_proxy
+from tcp_proxy.async_proxy import Proxy, open_backend
 from tcp_proxy.backend import BackendConnectError
 from tests.conftest import EchoServer
-
-TIMEOUT = 10  # a failing test should fail, not hang
+from tests.helpers import TIMEOUT, close, read_until_eof
 
 Address = tuple[str, int]
 ProxyFactory = Callable[[Address], Awaitable[Address]]
-
-
-async def read_until_eof(reader: asyncio.StreamReader) -> bytes:
-    async with asyncio.timeout(TIMEOUT):
-        return await reader.read()  # no size given: read until EOF
-
-
-async def close(writer: asyncio.StreamWriter) -> None:
-    writer.close()
-    with contextlib.suppress(OSError):
-        await writer.wait_closed()
 
 
 def handler_tasks() -> list[asyncio.Task[object]]:
@@ -31,7 +19,7 @@ def handler_tasks() -> list[asyncio.Task[object]]:
     return [
         task
         for task in asyncio.all_tasks()
-        if getattr(task.get_coro(), "__qualname__", "") == "handle_client"
+        if getattr(task.get_coro(), "__qualname__", "") == "Proxy._on_client"
     ]
 
 
@@ -43,20 +31,13 @@ async def wait_for_no_handlers() -> None:
 
 
 @pytest.fixture
-async def proxy() -> AsyncIterator[ProxyFactory]:
+def proxy(make_proxy: Callable[..., Awaitable[Proxy]]) -> ProxyFactory:
     """Start a proxy for a given backend address; returns the proxy's address."""
-    servers: list[asyncio.Server] = []
 
     async def start(backend_address: Address) -> Address:
-        server = await start_proxy("127.0.0.1", 0, *backend_address, connect_timeout=2)
-        servers.append(server)
-        host, port = server.sockets[0].getsockname()[:2]
-        return host, port
+        return (await make_proxy(backend_address)).address
 
-    yield start
-    for server in servers:
-        server.close()
-
+    return start
 
 # --- open_backend -----------------------------------------------------------
 

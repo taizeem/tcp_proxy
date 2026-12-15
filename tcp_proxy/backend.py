@@ -19,6 +19,15 @@ class BackendConnectError(Exception):
         self.port = port
         self.reason = reason
 
+def describe_connect_error(exc: OSError, timeout: float) -> str:
+    """Turn a low-level connection error into a short, readable reason."""
+    if isinstance(exc, socket.gaierror):
+        return f"DNS resolution failed ({exc.strerror})"
+    if isinstance(exc, TimeoutError):
+        return f"timed out after {timeout}s"
+    if isinstance(exc, ConnectionRefusedError):
+        return "connection refused"
+    return exc.strerror or str(exc)  # unreachable network/host, etc.
 
 def connect_backend(
     host: str, port: int, timeout: float = DEFAULT_CONNECT_TIMEOUT
@@ -30,16 +39,10 @@ def connect_backend(
     """
     try:
         sock = socket.create_connection((host, port), timeout=timeout)
-    except socket.gaierror as exc:
+    except OSError as exc:
         raise BackendConnectError(
-            host, port, f"DNS resolution failed ({exc.strerror})"
+            host, port, describe_connect_error(exc, timeout)
         ) from exc
-    except TimeoutError as exc:
-        raise BackendConnectError(host, port, f"timed out after {timeout}s") from exc
-    except ConnectionRefusedError as exc:
-        raise BackendConnectError(host, port, "connection refused") from exc
-    except OSError as exc:  # unreachable network/host, etc.
-        raise BackendConnectError(host, port, exc.strerror or str(exc)) from exc
 
     # create_connection left the connect timeout on the socket. Established
     

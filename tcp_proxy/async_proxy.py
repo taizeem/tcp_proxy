@@ -15,6 +15,12 @@ from tcp_proxy.backend import (
 )
 from tcp_proxy.forwarding import CHUNK_SIZE, RelayResult
 
+
+# Longest we wait for a graceful close to flush before aborting the socket.
+CLOSE_TIMEOUT = 5.0
+DEFAULT_IDLE_TIMEOUT = 300.0
+
+
 logger = logging.getLogger(__name__)
 
 Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
@@ -39,11 +45,18 @@ async def open_backend(
         ) from exc
 
 
-async def close_writer(writer: asyncio.StreamWriter) -> None:
-    """Close a stream and wait until its socket is really closed."""
-    writer.close()  # flushes pending bytes first, then closes the socket
-    with contextlib.suppress(OSError):  # the peer may already have reset it
-        await writer.wait_closed()
+async def close_writers(*writers: asyncio.StreamWriter) -> None:
+    """Close streams, waiting at most CLOSE_TIMEOUT each before aborting."""
+    for writer in writers:
+        writer.close()  # flushes pending bytes first, then closes the socket
+    for writer in writers:
+        try:
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await writer.wait_closed()
+        except TimeoutError:  # the peer never reads what we have buffered
+            writer.transport.abort()
+        except OSError:  # already reset by the peer
+            pass
 
 
 async def pump(
@@ -51,18 +64,22 @@ async def pump(
     dst: asyncio.StreamWriter,
     label: str,
     abort: Callable[[], None],
+    touch: Callable[[], None],
 ) -> int:
     """Copy bytes from ``src`` to ``dst`` until EOF or error.
 
     EOF is passed on as a half-close, so the opposite direction keeps working.
     On error ``abort`` tears down both connections, which also wakes the task
-    pumping the other way. Returns the number of bytes forwarded.
+    pumping the other way. ``touch`` records activity for the idle timeout.
+    Returns the number of bytes forwarded.
     """
     total = 0
     try:
         while chunk := await src.read(CHUNK_SIZE):  # b"" means EOF
+            touch()
             dst.write(chunk)  # queues the bytes; never blocks
             await dst.drain()  # suspends here if dst is slow: backpressure
+            touch()  # a slow but progressing receiver is not idle
             total += len(chunk)
         logger.debug("%s: EOF after %d bytes", label, total)
         if dst.can_write_eof() and not dst.transport.is_closing():
@@ -78,8 +95,14 @@ async def relay(
     client_writer: asyncio.StreamWriter,
     backend_reader: asyncio.StreamReader,
     backend_writer: asyncio.StreamWriter,
+    idle_timeout: float | None = None,
 ) -> RelayResult:
-    """Forward both directions concurrently until both have finished."""
+    """Forward both directions until both have finished.
+
+    Raises ``TimeoutError`` if no bytes move in either direction for
+    ``idle_timeout`` seconds (``None`` disables the timeout).
+    """
+    loop = asyncio.get_running_loop()
 
     def abort() -> None:
         # abort() drops unsent data and closes immediately; the reader on each
@@ -87,16 +110,22 @@ async def relay(
         client_writer.transport.abort()
         backend_writer.transport.abort()
 
-    async with asyncio.TaskGroup() as group:
-        upstream = group.create_task(
-            pump(client_reader, backend_writer, "client->backend", abort)
-        )
-        downstream = group.create_task(
-            pump(backend_reader, client_writer, "backend->client", abort)
-        )
-    # Leaving the block means both tasks are done.
-    return RelayResult(a_to_b=upstream.result(), b_to_a=downstream.result())
+    async with asyncio.timeout(idle_timeout) as deadline:
 
+        def touch() -> None:
+            # Push the deadline back. Once it has fired, the state can no
+            # longer change, so skip the call.
+            if idle_timeout is not None and not deadline.expired():
+                deadline.reschedule(loop.time() + idle_timeout)
+
+        async with asyncio.TaskGroup() as group:
+            upstream = group.create_task(
+                pump(client_reader, backend_writer, "client->backend", abort, touch)
+            )
+            downstream = group.create_task(
+                pump(backend_reader, client_writer, "backend->client", abort, touch)
+            )
+    return RelayResult(a_to_b=upstream.result(), b_to_a=downstream.result())
 
 async def handle_client(
     reader: asyncio.StreamReader,
@@ -104,6 +133,7 @@ async def handle_client(
     backend_host: str,
     backend_port: int,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
 ) -> None:
     """Serve one client: connect to the backend and relay until both sides finish."""
     client = _format_addr(writer.get_extra_info("peername"))
@@ -124,7 +154,13 @@ async def handle_client(
             _format_addr(backend_writer.get_extra_info("peername")),
         )
         started = time.monotonic()
-        result = await relay(reader, writer, backend_reader, backend_writer)
+        try:
+            result = await relay(
+                reader, writer, backend_reader, backend_writer, idle_timeout
+            )
+        except TimeoutError:
+            logger.info("client %s idle for %ss, closing", client, idle_timeout)
+            return
         logger.info(
             "client %s finished in %.2fs: %d bytes to backend, %d bytes to client",
             client,
@@ -134,10 +170,8 @@ async def handle_client(
         )
     finally:
         # Runs on success, failure, and cancellation alike.
-        if backend_writer is not None:
-            await close_writer(backend_writer)
-        await close_writer(writer)
-
+        streams = [w for w in (backend_writer, writer) if w is not None]
+        await close_writers(*streams)
 
 class Proxy:
     """A TCP reverse proxy: accepts clients and relays each one to the backend."""
@@ -150,6 +184,7 @@ class Proxy:
         backend_port: int,
         *,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
         backlog: int = 128,
     ) -> None:
         self._host = host
@@ -157,6 +192,7 @@ class Proxy:
         self._backend_host = backend_host
         self._backend_port = backend_port
         self._connect_timeout = connect_timeout
+        self._idle_timeout = idle_timeout
         self._backlog = backlog
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
@@ -203,6 +239,7 @@ class Proxy:
                 self._backend_host,
                 self._backend_port,
                 self._connect_timeout,
+                self._idle_timeout,
             )
         except Exception:  # a bug while serving one client must not affect others
             client = _format_addr(writer.get_extra_info("peername"))

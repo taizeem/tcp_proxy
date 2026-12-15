@@ -1,7 +1,7 @@
 """Asynchronous proxy: many clients served concurrently on a single thread."""
 
 from __future__ import annotations
-
+import signal
 import asyncio
 import contextlib
 import logging
@@ -21,6 +21,8 @@ CLOSE_TIMEOUT = 5.0
 DEFAULT_IDLE_TIMEOUT = 300.0
 
 DEFAULT_MAX_CONNECTIONS = 256  # about 512 descriptors, safely under a 1024 ulimit
+
+DEFAULT_SHUTDOWN_GRACE = 10.0
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +201,7 @@ class Proxy:
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
         self._max_connections = max_connections
+        self.closing = False
 
     async def start(self) -> None:
         """Bind, listen, and start accepting clients."""
@@ -223,20 +226,38 @@ class Proxy:
     async def serve_forever(self) -> None:
         await self._require_server().serve_forever()
 
-    def close(self) -> None:
-        """Stop accepting new connections. Existing connections are not touched."""
-        if self._server is not None:
-            self._server.close()
+    async def shutdown(self, grace: float = DEFAULT_SHUTDOWN_GRACE) -> None:
+        """Stop accepting, give active connections ``grace`` seconds, cancel the rest."""
+        if self._server is None:
+            return
+        self._closing = True
+        self._server.close()  # closes the listening socket: new connects are refused
+
+        active = set(self._tasks)
+        if active:
+            logger.info(
+                "shutting down: waiting up to %.0fs for %d connection(s)", grace, len(active)
+            )
+            _, pending = await asyncio.wait(active, timeout=grace)
+            if pending:
+                logger.warning("grace period over: cancelling %d connection(s)", len(pending))
+                for task in pending:
+                    task.cancel()  # each handler's finally block closes its sockets
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await self._server.wait_closed()
+        logger.info("shutdown complete")
 
     async def _on_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         client = _format_addr(writer.get_extra_info("peername"))
-        if len(self._tasks) >= self._max_connections:
-            logger.warning(
-                "rejecting %s: connection limit (%d) reached", client, self._max_connections
-            )
-            await close_writers(writer)  # fail fast: the client sees an immediate EOF
+        if self._closing or len(self._tasks) >= self._max_connections:
+            reason = "shutting down" if self._closing else "connection limit reached"
+            logger.warning("rejecting %s: %s", client, reason)
+            await close_writers(writer)
             return
 
         task = asyncio.current_task()
@@ -259,3 +280,20 @@ class Proxy:
         if self._server is None:
             raise RuntimeError("proxy not started")
         return self._server
+
+async def serve(proxy: Proxy, shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE) -> None:
+    """Run the proxy until SIGINT or SIGTERM, then shut it down gracefully (Unix)."""
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for sig in signals:
+        # Turns the OS signal into an ordinary callback on the event loop.
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        await proxy.start()
+        await stop.wait()
+        logger.info("stop signal received")
+    finally:
+        for sig in signals:
+            loop.remove_signal_handler(sig)
+        await proxy.shutdown(shutdown_grace)

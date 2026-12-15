@@ -78,4 +78,4 @@ async def make_proxy() -> AsyncIterator[Callable[..., Awaitable[Proxy]]]:
 
     yield start
     for proxy in proxies:
-        proxy.close()
+        await proxy.shutdown(grace=1)

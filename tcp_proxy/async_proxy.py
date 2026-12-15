@@ -20,6 +20,7 @@ from tcp_proxy.forwarding import CHUNK_SIZE, RelayResult
 CLOSE_TIMEOUT = 5.0
 DEFAULT_IDLE_TIMEOUT = 300.0
 
+DEFAULT_MAX_CONNECTIONS = 256  # about 512 descriptors, safely under a 1024 ulimit
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,7 @@ class Proxy:
         *,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
         backlog: int = 128,
     ) -> None:
         self._host = host
@@ -196,6 +198,7 @@ class Proxy:
         self._backlog = backlog
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
+        self._max_connections = max_connections
 
     async def start(self) -> None:
         """Bind, listen, and start accepting clients."""
@@ -228,7 +231,14 @@ class Proxy:
     async def _on_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        # asyncio runs this callback as its own task, one per accepted client.
+        client = _format_addr(writer.get_extra_info("peername"))
+        if len(self._tasks) >= self._max_connections:
+            logger.warning(
+                "rejecting %s: connection limit (%d) reached", client, self._max_connections
+            )
+            await close_writers(writer)  # fail fast: the client sees an immediate EOF
+            return
+
         task = asyncio.current_task()
         assert task is not None
         self._tasks.add(task)
@@ -242,11 +252,9 @@ class Proxy:
                 self._idle_timeout,
             )
         except Exception:  # a bug while serving one client must not affect others
-            client = _format_addr(writer.get_extra_info("peername"))
             logger.exception("unexpected error while serving %s", client)
         finally:
-            self._tasks.discard(task)  # runs on success, failure and cancellation
-
+            self._tasks.discard(task)
     def _require_server(self) -> asyncio.Server:
         if self._server is None:
             raise RuntimeError("proxy not started")

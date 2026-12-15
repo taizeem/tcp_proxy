@@ -5,8 +5,10 @@ from __future__ import annotations
 import functools
 import logging
 import socket
+import time
 
 from tcp_proxy.backend import DEFAULT_CONNECT_TIMEOUT, BackendConnectError, connect_backend
+from tcp_proxy.forwarding import relay
 from tcp_proxy.server import Address, ClientHandler
 
 logger = logging.getLogger(__name__)
@@ -27,10 +29,7 @@ def handle_client(
     backend_port: int,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
 ) -> None:
-    """Open the backend connection for one client.
-
-    
-    """
+    """Connect to the backend and forward traffic until the connection ends."""
     try:
         backend_sock = connect_backend(backend_host, backend_port, connect_timeout)
     except BackendConnectError as exc:
@@ -47,7 +46,15 @@ def handle_client(
             proxy_port,
             _format_peer(backend_sock),
         )
-        
+        started = time.monotonic()
+        result = relay(client_sock, backend_sock)
+        logger.info(
+            "client %s:%d finished in %.2fs: %d bytes to backend, %d bytes to client",
+            *client_addr,
+            time.monotonic() - started,
+            result.a_to_b,
+            result.b_to_a,
+        )
 
 
 def make_handler(

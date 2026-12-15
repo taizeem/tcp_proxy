@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment and tool caches
+.venv/
+.pytest_cache/
+
+# Secrets and local config
+.env
+
+# Packet captures and personal learning notes (never committed)
+*.pcap
+*.pcapng
+notes/

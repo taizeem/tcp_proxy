@@ -201,7 +201,7 @@ class Proxy:
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
         self._max_connections = max_connections
-        self.closing = False
+        self._closing = False
 
     async def start(self) -> None:
         """Bind, listen, and start accepting clients."""

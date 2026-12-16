@@ -34,6 +34,7 @@ def test_defaults() -> None:
         max_connections=DEFAULT_MAX_CONNECTIONS,
         shutdown_grace=DEFAULT_SHUTDOWN_GRACE,
         log_level="INFO",
+        stats_interval=None,
     )
 
 
@@ -56,6 +57,7 @@ def test_every_option_can_be_set() -> None:
             "--idle-timeout", "60",
             "--max-connections", "10",
             "--shutdown-grace", "3",
+             "--stats-interval", "30",
             "--log-level", "debug",
         ]
     )
@@ -68,12 +70,16 @@ def test_every_option_can_be_set() -> None:
         idle_timeout=60.0,
         max_connections=10,
         shutdown_grace=3.0,
+        stats_interval=30.0,
         log_level="DEBUG",  # normalised to upper case
     )
 
 
 def test_idle_timeout_zero_disables_it() -> None:
     assert parse("--idle-timeout", "0").idle_timeout is None
+
+def test_stats_interval_zero_disables_reporting() -> None:
+    assert parse("--stats-interval", "0").stats_interval is None
 
 
 @pytest.mark.parametrize("missing", ["--backend", "--backend-port"])
@@ -140,6 +146,3 @@ def test_help_exits_successfully(capsys: pytest.CaptureFixture[str]) -> None:
         parse_args(["--help"])
     assert info.value.code == 0
     assert "--backend-port" in capsys.readouterr().out
-
-def test_stats_interval_zero_disables_reporting() -> None:
-    assert parse("--stats-interval", "0").stats_interval is None

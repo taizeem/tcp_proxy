@@ -13,6 +13,7 @@ from tcp_proxy.async_proxy import (
     DEFAULT_SHUTDOWN_GRACE,
 )
 from tcp_proxy.backend import DEFAULT_CONNECT_TIMEOUT
+from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_LISTEN_HOST = "127.0.0.1"  # local only; exposing the proxy is an explicit choice
@@ -33,6 +34,8 @@ class Config:
     shutdown_grace: float
     stats_interval: float | None  # None means "no periodic statistics"
     log_level: str
+    extra_backends: tuple[tuple[str, int], ...] = ()
+    backend_cooldown: float = DEFAULT_BACKEND_COOLDOWN
 
 
 # --- validators: each turns a raw string into a typed value or a clear error --------
@@ -63,6 +66,19 @@ def listen_port(value: str) -> int:
 
 def backend_port(value: str) -> int:
     return _port(value, 1)  # connecting to port 0 is never meaningful
+
+def backend_address(value: str) -> tuple[str, int]:
+    """Parse HOST:PORT. IPv6 literals need brackets: [::1]:9000."""
+    host, separator, port_text = value.rpartition(":")
+    if not separator or not host:
+        raise argparse.ArgumentTypeError(f"expected HOST:PORT, got {value!r}")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    elif ":" in host:
+        raise argparse.ArgumentTypeError(
+            f"write IPv6 addresses in brackets, e.g. [::1]:9000 (got {value!r})"
+        )
+    return _hostname(host), backend_port(port_text)
 
 
 def _finite_number(value: str) -> float:
@@ -145,6 +161,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="backend port",
     )
 
+    backend.add_argument(
+        "--extra-backend",
+        dest="extra_backends",
+        type=backend_address,
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="additional backend; repeat for more. Clients are spread "
+        "round-robin across all backends",
+    )
+    backend.add_argument(
+        "--backend-cooldown",
+        type=positive_seconds,
+        default=DEFAULT_BACKEND_COOLDOWN,
+        metavar="SECONDS",
+        help="how long a failed backend is skipped before it is tried again "
+        "(default: %(default)s)",
+    )
+
     limits = parser.add_argument_group("timeouts and limits")
     limits.add_argument(
         "--connect-timeout",
@@ -210,4 +245,6 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         shutdown_grace=ns.shutdown_grace,
         stats_interval=None if ns.stats_interval == 0 else ns.stats_interval,
         log_level=ns.log_level,
+        extra_backends=tuple(ns.extra_backends),
+        backend_cooldown=ns.backend_cooldown,
     )

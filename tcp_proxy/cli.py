@@ -43,6 +43,8 @@ def build_proxy(config: Config) -> Proxy:
         connect_timeout=config.connect_timeout,
         idle_timeout=config.idle_timeout,
         max_connections=config.max_connections,
+        extra_backends=config.extra_backends,
+        backend_cooldown=config.backend_cooldown,
     )
 
 

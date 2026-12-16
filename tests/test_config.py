@@ -146,3 +146,26 @@ def test_help_exits_successfully(capsys: pytest.CaptureFixture[str]) -> None:
         parse_args(["--help"])
     assert info.value.code == 0
     assert "--backend-port" in capsys.readouterr().out
+
+def test_extra_backends_default_to_none() -> None:
+    assert parse().extra_backends == ()
+
+
+def test_extra_backends_can_be_repeated() -> None:
+    config = parse("--extra-backend", "10.0.0.2:9000", "--extra-backend", "[::1]:9001")
+    assert config.extra_backends == (("10.0.0.2", 9000), ("::1", 9001))
+
+
+@pytest.mark.parametrize(
+    "value", ["nohost", "host:", ":80", "host:0", "host:99999", "a:b:80", "[]:80"]
+)
+def test_invalid_extra_backends_are_rejected(
+    value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    err = assert_usage_error([*REQUIRED, "--extra-backend", value], capsys)
+    assert "--extra-backend" in err
+
+
+def test_backend_cooldown_is_validated(capsys: pytest.CaptureFixture[str]) -> None:
+    assert parse("--backend-cooldown", "3").backend_cooldown == 3.0
+    assert_usage_error([*REQUIRED, "--backend-cooldown", "0"], capsys)

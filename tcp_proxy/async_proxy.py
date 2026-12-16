@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from tcp_proxy.backend import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -14,6 +14,7 @@ from tcp_proxy.backend import (
     describe_connect_error,
 )
 from tcp_proxy.forwarding import CHUNK_SIZE
+from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN, BackendPool
 from tcp_proxy.stats import (
     FAILURE_OUTCOMES,
     ConnectionStats,
@@ -50,6 +51,29 @@ async def open_backend(
         raise BackendConnectError(
             host, port, describe_connect_error(exc, timeout)
         ) from exc
+
+
+async def connect_via_pool(pool: BackendPool, timeout: float) -> Streams:
+    """Connect to the first of the pool's candidates that accepts us.
+
+    Every failure is reported to the pool so later clients skip that backend.
+    Raises the last ``BackendConnectError`` if every candidate fails. Failover
+    only exists here, at connect time: once bytes flow, a broken connection
+    cannot be replayed elsewhere.
+    """
+    last_error: BackendConnectError | None = None
+    for backend in pool.candidates():
+        try:
+            streams = await open_backend(backend.host, backend.port, timeout)
+        except BackendConnectError as exc:
+            pool.report_failure(backend)
+            logger.debug("backend %s failed, trying the next one: %s", backend, exc.reason)
+            last_error = exc
+            continue
+        pool.report_success(backend)
+        return streams
+    assert last_error is not None  # candidates() is never empty
+    raise last_error
 
 
 async def close_writers(*writers: asyncio.StreamWriter) -> None:
@@ -161,25 +185,21 @@ async def relay(
 async def handle_client(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
-    backend_host: str,
-    backend_port: int,
+    pool: BackendPool,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
     conn: ConnectionStats | None = None,
 ) -> None:
-    """Serve one client: connect to the backend and relay until both sides finish.
+    """Serve one client: connect to a backend and relay until both sides finish.
 
     Progress and the final outcome are recorded in ``conn``.
     """
     if conn is None:
         conn = ConnectionStats(client=_format_addr(writer.get_extra_info("peername")))
-    conn.backend = f"{backend_host}:{backend_port}"  # the configured target for now
     backend_writer: asyncio.StreamWriter | None = None
     try:
         try:
-            backend_reader, backend_writer = await open_backend(
-                backend_host, backend_port, connect_timeout
-            )
+            backend_reader, backend_writer = await connect_via_pool(pool, connect_timeout)
         except BackendConnectError as exc:
             conn.outcome = Outcome.BACKEND_FAILED
             logger.error("client %s: %s", conn.client, exc)
@@ -227,7 +247,7 @@ def _log_closed(conn: ConnectionStats, active: int) -> None:
 
 
 class Proxy:
-    """A TCP reverse proxy: accepts clients and relays each one to the backend."""
+    """A TCP reverse proxy: accepts clients and relays each one to a backend."""
 
     def __init__(
         self,
@@ -236,6 +256,8 @@ class Proxy:
         backend_host: str,
         backend_port: int,
         *,
+        extra_backends: Sequence[tuple[str, int]] = (),
+        backend_cooldown: float = DEFAULT_BACKEND_COOLDOWN,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
@@ -243,8 +265,9 @@ class Proxy:
     ) -> None:
         self._host = host
         self._port = port
-        self._backend_host = backend_host
-        self._backend_port = backend_port
+        self._pool = BackendPool(
+            [(backend_host, backend_port), *extra_backends], cooldown=backend_cooldown
+        )
         self._connect_timeout = connect_timeout
         self._idle_timeout = idle_timeout
         self._max_connections = max_connections
@@ -269,6 +292,10 @@ class Proxy:
         """The bound address (useful when port 0 was requested)."""
         host, port = self._require_server().sockets[0].getsockname()[:2]
         return host, port
+
+    @property
+    def pool(self) -> BackendPool:
+        return self._pool
 
     @property
     def active_connections(self) -> int:
@@ -330,8 +357,7 @@ class Proxy:
             await handle_client(
                 reader,
                 writer,
-                self._backend_host,
-                self._backend_port,
+                self._pool,
                 self._connect_timeout,
                 self._idle_timeout,
                 conn,

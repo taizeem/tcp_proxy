@@ -36,6 +36,7 @@ class Config:
     log_level: str
     extra_backends: tuple[tuple[str, int], ...] = ()
     backend_cooldown: float = DEFAULT_BACKEND_COOLDOWN
+    health_interval: float | None = None  # None means "no active health checks"
 
 
 # --- validators: each turns a raw string into a typed value or a clear error --------
@@ -180,6 +181,14 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: %(default)s)",
     )
 
+    backend.add_argument(
+        "--health-interval",
+        type=non_negative_seconds,
+        default=0.0,
+        metavar="SECONDS",
+        help="probe every backend with a TCP connect this often; 0 disables "
+        "(default: %(default)s)",
+    )
     limits = parser.add_argument_group("timeouts and limits")
     limits.add_argument(
         "--connect-timeout",
@@ -247,4 +256,5 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         log_level=ns.log_level,
         extra_backends=tuple(ns.extra_backends),
         backend_cooldown=ns.backend_cooldown,
+        health_interval=None if ns.health_interval == 0 else ns.health_interval,
     )

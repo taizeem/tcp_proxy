@@ -169,3 +169,9 @@ def test_invalid_extra_backends_are_rejected(
 def test_backend_cooldown_is_validated(capsys: pytest.CaptureFixture[str]) -> None:
     assert parse("--backend-cooldown", "3").backend_cooldown == 3.0
     assert_usage_error([*REQUIRED, "--backend-cooldown", "0"], capsys)
+
+def test_health_interval_option(capsys: pytest.CaptureFixture[str]) -> None:
+    assert parse().health_interval is None
+    assert parse("--health-interval", "0").health_interval is None
+    assert parse("--health-interval", "5").health_interval == 5.0
+    assert_usage_error([*REQUIRED, "--health-interval", "-1"], capsys)

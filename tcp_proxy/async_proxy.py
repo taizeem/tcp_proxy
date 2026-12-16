@@ -14,7 +14,7 @@ from tcp_proxy.backend import (
     describe_connect_error,
 )
 from tcp_proxy.forwarding import CHUNK_SIZE
-from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN, BackendPool
+from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN, BackendPool, Backend
 from tcp_proxy.stats import (
     FAILURE_OUTCOMES,
     ConnectionStats,
@@ -74,6 +74,33 @@ async def connect_via_pool(pool: BackendPool, timeout: float) -> Streams:
         return streams
     assert last_error is not None  # candidates() is never empty
     raise last_error
+
+async def check_backend(backend: Backend, timeout: float) -> bool:
+    """Probe a backend with a plain TCP connect. True if it accepted the connection."""
+    try:
+        _, writer = await open_backend(backend.host, backend.port, timeout)
+    except BackendConnectError:
+        return False
+    await close_writers(writer)
+    return True
+
+
+async def run_health_checks(pool: BackendPool, interval: float, timeout: float) -> None:
+    """Probe every backend (healthy or not) each ``interval`` seconds until cancelled."""
+    while True:
+        try:
+            results = await asyncio.gather(
+                *(check_backend(backend, timeout) for backend in pool.backends)
+            )
+        except Exception:  # a dead checker would silently stop noticing failures
+            logger.exception("health check cycle failed")
+        else:
+            for backend, ok in zip(pool.backends, results, strict=True):
+                if ok:
+                    pool.report_success(backend)
+                else:
+                    pool.report_failure(backend)
+        await asyncio.sleep(interval)
 
 
 async def close_writers(*writers: asyncio.StreamWriter) -> None:
@@ -389,6 +416,8 @@ async def serve(
     proxy: Proxy,
     shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE,
     stats_interval: float | None = None,
+    health_interval: float | None = None,
+    health_timeout: float = DEFAULT_CONNECT_TIMEOUT,
 ) -> None:
     """Run the proxy until SIGINT or SIGTERM, then shut it down gracefully (Unix)."""
     loop = asyncio.get_running_loop()
@@ -397,21 +426,29 @@ async def serve(
     for sig in signals:
         # Turns the OS signal into an ordinary callback on the event loop.
         loop.add_signal_handler(sig, stop.set)
-    reporter: asyncio.Task[None] | None = None
+    background: list[asyncio.Task[None]] = []
     started = False
     try:
         await proxy.start()
         started = True
         if stats_interval is not None:
-            reporter = asyncio.create_task(report_periodically(proxy, stats_interval))
+            background.append(
+                asyncio.create_task(report_periodically(proxy, stats_interval))
+            )
+        if health_interval is not None:
+            background.append(
+                asyncio.create_task(
+                    run_health_checks(proxy.pool, health_interval, health_timeout)
+                )
+            )
         await stop.wait()
         logger.info("stop signal received")
     finally:
         for sig in signals:
             loop.remove_signal_handler(sig)
-        if reporter is not None:
-            reporter.cancel()
-            await asyncio.gather(reporter, return_exceptions=True)
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         await proxy.shutdown(shutdown_grace)
         if started:  # not after a failed start: there is nothing to report
             logger.info("final statistics: %s", proxy.stats().format())

@@ -1,12 +1,16 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
+import os
+import signal
+import sys
 
 import pytest
 
 from tcp_proxy.async_proxy import Proxy
 from tcp_proxy.stats import Outcome
 from tests.helpers import TIMEOUT, close, read_until_eof, wait_for_active
+from tests.conftest import EchoServer
 
 MakeProxy = Callable[..., Awaitable[Proxy]]
 Address = tuple[str, int]
@@ -114,3 +118,56 @@ async def test_unhealthy_backend_is_still_tried_when_nothing_else_is_left(
         assert proxy.pool.backends[0].healthy
     finally:
         server.close()
+
+
+
+from tcp_proxy.async_proxy import check_backend, run_health_checks, serve
+from tcp_proxy.pool import Backend, BackendPool
+from tests.helpers import wait_until
+
+
+async def hang_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    writer.close()
+
+
+async def test_check_backend_reports_reachability(unused_port: int) -> None:
+    server = await asyncio.start_server(hang_up, "127.0.0.1", 0)
+    try:
+        host, port = server.sockets[0].getsockname()[:2]
+        assert await check_backend(Backend(host, port), timeout=2) is True
+    finally:
+        server.close()
+    assert await check_backend(Backend("127.0.0.1", unused_port), timeout=2) is False
+
+
+async def test_health_checks_detect_failure_and_recovery(unused_port: int) -> None:
+    pool = BackendPool([("127.0.0.1", unused_port)], cooldown=60)
+    backend = pool.backends[0]
+    task = asyncio.create_task(run_health_checks(pool, interval=0.05, timeout=1))
+    try:
+        await wait_until(lambda: not backend.healthy)  # nothing listens yet
+
+        server = await asyncio.start_server(hang_up, "127.0.0.1", unused_port)
+        try:
+            # Recovery is noticed by the next probe, long before the 60s cooldown.
+            await wait_until(lambda: backend.healthy)
+        finally:
+            server.close()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix signal handling")
+async def test_serve_runs_health_checks_until_shutdown(
+    echo_server: "EchoServer", unused_port: int
+) -> None:
+    proxy = Proxy(
+        "127.0.0.1", 0, *echo_server.address, extra_backends=[("127.0.0.1", unused_port)]
+    )
+    task = asyncio.create_task(serve(proxy, shutdown_grace=1, health_interval=0.05))
+    await wait_until(lambda: not proxy.pool.backends[1].healthy)  # found by a probe
+
+    os.kill(os.getpid(), signal.SIGTERM)
+    async with asyncio.timeout(TIMEOUT):
+        await task

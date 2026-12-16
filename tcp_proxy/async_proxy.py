@@ -1,11 +1,11 @@
 """Asynchronous proxy: many clients served concurrently on a single thread."""
 
 from __future__ import annotations
-import signal
+
 import asyncio
 import contextlib
 import logging
-import time
+import signal
 from collections.abc import Callable
 
 from tcp_proxy.backend import (
@@ -13,20 +13,24 @@ from tcp_proxy.backend import (
     BackendConnectError,
     describe_connect_error,
 )
-from tcp_proxy.forwarding import CHUNK_SIZE, RelayResult
-
-
-# Longest we wait for a graceful close to flush before aborting the socket.
-CLOSE_TIMEOUT = 5.0
-DEFAULT_IDLE_TIMEOUT = 300.0
-
-DEFAULT_MAX_CONNECTIONS = 256  # about 512 descriptors, safely under a 1024 ulimit
-
-DEFAULT_SHUTDOWN_GRACE = 10.0
+from tcp_proxy.forwarding import CHUNK_SIZE
+from tcp_proxy.stats import (
+    FAILURE_OUTCOMES,
+    ConnectionStats,
+    Outcome,
+    ProxyStats,
+    StatsSnapshot,
+)
 
 logger = logging.getLogger(__name__)
 
 Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+
+# Longest we wait for a graceful close to flush before aborting the socket.
+CLOSE_TIMEOUT = 5.0
+DEFAULT_IDLE_TIMEOUT = 300.0
+DEFAULT_MAX_CONNECTIONS = 256  # about 512 descriptors, safely under a 1024 ulimit
+DEFAULT_SHUTDOWN_GRACE = 10.0
 
 
 def _format_addr(addr: object) -> str:
@@ -68,13 +72,14 @@ async def pump(
     label: str,
     abort: Callable[[], None],
     touch: Callable[[], None],
-) -> int:
+    on_bytes: Callable[[int], None],
+) -> None:
     """Copy bytes from ``src`` to ``dst`` until EOF or error.
 
     EOF is passed on as a half-close, so the opposite direction keeps working.
     On error ``abort`` tears down both connections, which also wakes the task
-    pumping the other way. ``touch`` records activity for the idle timeout.
-    Returns the number of bytes forwarded.
+    pumping the other way. ``touch`` records activity for the idle timeout, and
+    ``on_bytes`` reports each chunk that was handed to ``dst``.
     """
     total = 0
     try:
@@ -83,6 +88,7 @@ async def pump(
             dst.write(chunk)  # queues the bytes; never blocks
             await dst.drain()  # suspends here if dst is slow: backpressure
             touch()  # a slow but progressing receiver is not idle
+            on_bytes(len(chunk))
             total += len(chunk)
         logger.debug("%s: EOF after %d bytes", label, total)
         if dst.can_write_eof() and not dst.transport.is_closing():
@@ -90,7 +96,6 @@ async def pump(
     except OSError as exc:
         logger.debug("%s: aborted after %d bytes: %s", label, total, exc)
         abort()
-    return total
 
 
 async def relay(
@@ -98,20 +103,29 @@ async def relay(
     client_writer: asyncio.StreamWriter,
     backend_reader: asyncio.StreamReader,
     backend_writer: asyncio.StreamWriter,
+    conn: ConnectionStats,
     idle_timeout: float | None = None,
-) -> RelayResult:
+) -> None:
     """Forward both directions until both have finished.
 
-    Raises ``TimeoutError`` if no bytes move in either direction for
-    ``idle_timeout`` seconds (``None`` disables the timeout).
+    Byte counts are added to ``conn`` as data moves, so they survive an idle
+    timeout or a cancellation. Raises ``TimeoutError`` if no bytes move in
+    either direction for ``idle_timeout`` seconds (``None`` disables it).
     """
     loop = asyncio.get_running_loop()
 
     def abort() -> None:
         # abort() drops unsent data and closes immediately; the reader on each
         # transport then sees EOF, so the other pump wakes up and finishes.
+        conn.aborted = True
         client_writer.transport.abort()
         backend_writer.transport.abort()
+
+    def count_to_backend(n: int) -> None:
+        conn.to_backend += n
+
+    def count_to_client(n: int) -> None:
+        conn.to_client += n
 
     async with asyncio.timeout(idle_timeout) as deadline:
 
@@ -122,13 +136,27 @@ async def relay(
                 deadline.reschedule(loop.time() + idle_timeout)
 
         async with asyncio.TaskGroup() as group:
-            upstream = group.create_task(
-                pump(client_reader, backend_writer, "client->backend", abort, touch)
+            group.create_task(
+                pump(
+                    client_reader,
+                    backend_writer,
+                    "client->backend",
+                    abort,
+                    touch,
+                    count_to_backend,
+                )
             )
-            downstream = group.create_task(
-                pump(backend_reader, client_writer, "backend->client", abort, touch)
+            group.create_task(
+                pump(
+                    backend_reader,
+                    client_writer,
+                    "backend->client",
+                    abort,
+                    touch,
+                    count_to_client,
+                )
             )
-    return RelayResult(a_to_b=upstream.result(), b_to_a=downstream.result())
+
 
 async def handle_client(
     reader: asyncio.StreamReader,
@@ -137,9 +165,15 @@ async def handle_client(
     backend_port: int,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+    conn: ConnectionStats | None = None,
 ) -> None:
-    """Serve one client: connect to the backend and relay until both sides finish."""
-    client = _format_addr(writer.get_extra_info("peername"))
+    """Serve one client: connect to the backend and relay until both sides finish.
+
+    Progress and the final outcome are recorded in ``conn``.
+    """
+    if conn is None:
+        conn = ConnectionStats(client=_format_addr(writer.get_extra_info("peername")))
+    conn.backend = f"{backend_host}:{backend_port}"  # the configured target for now
     backend_writer: asyncio.StreamWriter | None = None
     try:
         try:
@@ -147,34 +181,50 @@ async def handle_client(
                 backend_host, backend_port, connect_timeout
             )
         except BackendConnectError as exc:
-            logger.error("client %s: %s", client, exc)
+            conn.outcome = Outcome.BACKEND_FAILED
+            logger.error("client %s: %s", conn.client, exc)
             return  # the finally block closes the client: it sees EOF
 
+        conn.via = _format_addr(backend_writer.get_extra_info("sockname"))
+        conn.backend = _format_addr(backend_writer.get_extra_info("peername"))
         logger.info(
-            "client %s -> proxy | proxy %s -> backend %s",
-            client,
-            _format_addr(backend_writer.get_extra_info("sockname")),
-            _format_addr(backend_writer.get_extra_info("peername")),
+            "connected client=%s via=%s backend=%s", conn.client, conn.via, conn.backend
         )
-        started = time.monotonic()
         try:
-            result = await relay(
-                reader, writer, backend_reader, backend_writer, idle_timeout
+            await relay(
+                reader, writer, backend_reader, backend_writer, conn, idle_timeout
             )
         except TimeoutError:
-            logger.info("client %s idle for %ss, closing", client, idle_timeout)
-            return
-        logger.info(
-            "client %s finished in %.2fs: %d bytes to backend, %d bytes to client",
-            client,
-            time.monotonic() - started,
-            result.a_to_b,
-            result.b_to_a,
-        )
+            conn.outcome = Outcome.IDLE_TIMEOUT
+            logger.info("client %s idle for %ss, closing", conn.client, idle_timeout)
+        else:
+            conn.outcome = Outcome.RESET if conn.aborted else Outcome.COMPLETED
+    except asyncio.CancelledError:
+        conn.outcome = Outcome.CANCELLED
+        raise  # cancellation must always propagate
     finally:
         # Runs on success, failure, and cancellation alike.
+        conn.finish()  # the duration excludes the time spent closing
         streams = [w for w in (backend_writer, writer) if w is not None]
         await close_writers(*streams)
+
+
+def _log_closed(conn: ConnectionStats, active: int) -> None:
+    """One summary line per connection: metadata only, never payload."""
+    level = logging.WARNING if conn.outcome in FAILURE_OUTCOMES else logging.INFO
+    logger.log(
+        level,
+        "closed client=%s backend=%s outcome=%s duration=%.2fs "
+        "to_backend=%d to_client=%d active=%d",
+        conn.client,
+        conn.backend or "-",
+        conn.outcome.value,
+        conn.duration or 0.0,
+        conn.to_backend,
+        conn.to_client,
+        active,
+    )
+
 
 class Proxy:
     """A TCP reverse proxy: accepts clients and relays each one to the backend."""
@@ -197,11 +247,12 @@ class Proxy:
         self._backend_port = backend_port
         self._connect_timeout = connect_timeout
         self._idle_timeout = idle_timeout
+        self._max_connections = max_connections
         self._backlog = backlog
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[object]] = set()  # one per active connection
-        self._max_connections = max_connections
-        self._closing = False
+        self._closing = False  # set once shutdown() begins
+        self._stats = ProxyStats()
 
     async def start(self) -> None:
         """Bind, listen, and start accepting clients."""
@@ -223,6 +274,10 @@ class Proxy:
     def active_connections(self) -> int:
         return len(self._tasks)
 
+    def stats(self) -> StatsSnapshot:
+        """Current counters. ``active`` comes straight from the task set."""
+        return self._stats.snapshot(active=len(self._tasks))
+
     async def serve_forever(self) -> None:
         await self._require_server().serve_forever()
 
@@ -236,11 +291,15 @@ class Proxy:
         active = set(self._tasks)
         if active:
             logger.info(
-                "shutting down: waiting up to %.0fs for %d connection(s)", grace, len(active)
+                "shutting down: waiting up to %.0fs for %d connection(s)",
+                grace,
+                len(active),
             )
             _, pending = await asyncio.wait(active, timeout=grace)
             if pending:
-                logger.warning("grace period over: cancelling %d connection(s)", len(pending))
+                logger.warning(
+                    "grace period over: cancelling %d connection(s)", len(pending)
+                )
                 for task in pending:
                     task.cancel()  # each handler's finally block closes its sockets
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -253,16 +312,20 @@ class Proxy:
     async def _on_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        # asyncio runs this callback as its own task, one per accepted client.
         client = _format_addr(writer.get_extra_info("peername"))
         if self._closing or len(self._tasks) >= self._max_connections:
             reason = "shutting down" if self._closing else "connection limit reached"
+            self._stats.record_rejected()
             logger.warning("rejecting %s: %s", client, reason)
-            await close_writers(writer)
+            await close_writers(writer)  # fail fast: the client sees an immediate EOF
             return
 
         task = asyncio.current_task()
         assert task is not None
         self._tasks.add(task)
+        conn = ConnectionStats(client=client)
+        logger.info("accepted client=%s active=%d", client, len(self._tasks))
         try:
             await handle_client(
                 reader,
@@ -271,15 +334,23 @@ class Proxy:
                 self._backend_port,
                 self._connect_timeout,
                 self._idle_timeout,
+                conn,
             )
         except Exception:  # a bug while serving one client must not affect others
             logger.exception("unexpected error while serving %s", client)
         finally:
+            # Runs on success, failure and cancellation. There is no await in
+            # here, so the count, the totals and the log line stay consistent.
+            conn.finish()
             self._tasks.discard(task)
+            self._stats.record(conn)
+            _log_closed(conn, active=len(self._tasks))
+
     def _require_server(self) -> asyncio.Server:
         if self._server is None:
             raise RuntimeError("proxy not started")
         return self._server
+
 
 async def serve(proxy: Proxy, shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE) -> None:
     """Run the proxy until SIGINT or SIGTERM, then shut it down gracefully (Unix)."""

@@ -3,6 +3,9 @@ import logging
 import socket
 import struct
 from collections.abc import Awaitable, Callable
+import os
+import signal
+import sys
 
 import pytest
 
@@ -10,6 +13,8 @@ from tcp_proxy.async_proxy import Proxy
 from tcp_proxy.stats import Outcome
 from tests.conftest import EchoServer
 from tests.helpers import TIMEOUT, close, read_until_eof, wait_for_active
+
+from tcp_proxy.async_proxy import serve
 
 MakeProxy = Callable[..., Awaitable[Proxy]]
 
@@ -169,3 +174,23 @@ async def test_log_lines_describe_connections_but_never_contain_payload(
     assert "outcome=completed" in caplog.text
     assert f"to_backend={len(secret)}" in caplog.text
     assert f"to_client={len(secret)}" in caplog.text
+
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix signal handling")
+async def test_serve_logs_periodic_and_final_statistics(
+    echo_server: EchoServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="tcp_proxy")
+    proxy = Proxy("127.0.0.1", 0, *echo_server.address)
+    task = asyncio.create_task(serve(proxy, shutdown_grace=1, stats_interval=0.1))
+
+    async with asyncio.timeout(TIMEOUT):
+        while "statistics:" not in caplog.text:  # the periodic report appeared
+            await asyncio.sleep(0.05)
+    assert "final statistics" not in caplog.text  # that one waits for shutdown
+
+    os.kill(os.getpid(), signal.SIGTERM)
+    async with asyncio.timeout(TIMEOUT):
+        await task
+    assert "final statistics: " in caplog.text

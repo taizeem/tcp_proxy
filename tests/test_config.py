@@ -140,3 +140,6 @@ def test_help_exits_successfully(capsys: pytest.CaptureFixture[str]) -> None:
         parse_args(["--help"])
     assert info.value.code == 0
     assert "--backend-port" in capsys.readouterr().out
+
+def test_stats_interval_zero_disables_reporting() -> None:
+    assert parse("--stats-interval", "0").stats_interval is None

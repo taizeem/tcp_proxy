@@ -57,7 +57,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     proxy = build_proxy(config)
     try:
-        asyncio.run(serve(proxy, config.shutdown_grace))
+        asyncio.run(serve(proxy, config.shutdown_grace, config.stats_interval))
     except OSError as exc:  # port in use, permission denied, bad listen address...
         logger.error(
             "cannot start proxy on %s:%d: %s", config.listen_host, config.listen_port, exc

@@ -352,7 +352,18 @@ class Proxy:
         return self._server
 
 
-async def serve(proxy: Proxy, shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE) -> None:
+async def report_periodically(proxy: Proxy, interval: float) -> None:
+    """Log a statistics summary every ``interval`` seconds until cancelled."""
+    while True:
+        await asyncio.sleep(interval)
+        logger.info("statistics: %s", proxy.stats().format())
+
+
+async def serve(
+    proxy: Proxy,
+    shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE,
+    stats_interval: float | None = None,
+) -> None:
     """Run the proxy until SIGINT or SIGTERM, then shut it down gracefully (Unix)."""
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -360,11 +371,21 @@ async def serve(proxy: Proxy, shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE) ->
     for sig in signals:
         # Turns the OS signal into an ordinary callback on the event loop.
         loop.add_signal_handler(sig, stop.set)
+    reporter: asyncio.Task[None] | None = None
+    started = False
     try:
         await proxy.start()
+        started = True
+        if stats_interval is not None:
+            reporter = asyncio.create_task(report_periodically(proxy, stats_interval))
         await stop.wait()
         logger.info("stop signal received")
     finally:
         for sig in signals:
             loop.remove_signal_handler(sig)
+        if reporter is not None:
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
         await proxy.shutdown(shutdown_grace)
+        if started:  # not after a failed start: there is nothing to report
+            logger.info("final statistics: %s", proxy.stats().format())

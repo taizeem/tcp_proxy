@@ -31,6 +31,7 @@ class Config:
     idle_timeout: float | None  # None means "never time out idle connections"
     max_connections: int
     shutdown_grace: float
+    stats_interval: float | None  # None means "no periodic statistics"
     log_level: str
 
 
@@ -176,6 +177,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="on SIGINT/SIGTERM, how long active connections may finish "
         "before being cancelled (default: %(default)s)",
     )
+    limits.add_argument(
+        "--stats-interval",
+        type=non_negative_seconds,
+        default=0.0,
+        metavar="SECONDS",
+        help="log a statistics summary every N seconds; 0 disables (default: %(default)s)",
+    )
 
     parser.add_argument(
         "--log-level",
@@ -200,5 +208,6 @@ def parse_args(argv: Sequence[str] | None = None) -> Config:
         idle_timeout=None if ns.idle_timeout == 0 else ns.idle_timeout,
         max_connections=ns.max_connections,
         shutdown_grace=ns.shutdown_grace,
+        stats_interval=None if ns.stats_interval == 0 else ns.stats_interval,
         log_level=ns.log_level,
     )

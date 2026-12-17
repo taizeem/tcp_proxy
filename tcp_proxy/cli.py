@@ -19,7 +19,7 @@ FD_OVERHEAD = 20
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
-
+EXIT_INTERRUPTED = 130  # 128 + SIGINT (2): the shell convention for "killed by Ctrl+C"
 
 def fd_limit_problem(max_connections: int) -> str | None:
     """Return a warning if the descriptor limit is too low for ``max_connections``."""
@@ -73,4 +73,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cannot start proxy on %s:%d: %s", config.listen_host, config.listen_port, exc
         )
         return EXIT_FAILURE
+    except KeyboardInterrupt:
+        # serve() handles the first Ctrl+C itself and shuts down gracefully. A
+        # second one, during the grace period, means "stop waiting": asyncio.run
+        # cancels the remaining connections, closing their sockets, and we exit.
+        logger.warning("interrupted again during shutdown: exiting")
+        return EXIT_INTERRUPTED
     return EXIT_OK

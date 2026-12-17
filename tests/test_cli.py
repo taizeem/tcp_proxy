@@ -9,9 +9,11 @@ import subprocess
 import sys
 import threading
 import time
+import asyncio
+
 from collections.abc import Iterator
 from pathlib import Path
-
+from typing import Any
 import pytest
 
 from tcp_proxy.cli import FD_OVERHEAD, fd_limit_problem, main
@@ -153,3 +155,14 @@ def test_runs_as_a_module_and_stops_cleanly_on_sigterm(echo_server: EchoServer) 
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+@pytest.mark.usefixtures("restore_logger")
+def test_second_interrupt_forces_exit_with_status_130(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def interrupted(coro: Any) -> None:
+        coro.close()  # never awaited: avoids a "coroutine was never awaited" warning
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(asyncio, "run", interrupted)
+    assert main(["--backend", "127.0.0.1", "--backend-port", "9"]) == 130

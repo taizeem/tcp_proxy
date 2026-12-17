@@ -7,6 +7,7 @@ import socket
 import time
 from collections.abc import Callable
 from types import TracebackType
+from typing import Self
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,7 @@ class Listener:
             raise RuntimeError("listener not started")
         return self._sock
 
-    def __enter__(self) -> Listener:
+    def __enter__(self) -> Self:
         self.start()
         return self
 

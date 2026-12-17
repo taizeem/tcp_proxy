@@ -13,3 +13,6 @@ __pycache__/
 *.pcap
 *.pcapng
 notes/
+
+.ruff_cache/
+.mypy_cache/

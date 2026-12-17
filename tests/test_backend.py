@@ -1,16 +1,16 @@
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Awaitable, Callable
 import os
 import signal
 import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
 
 from tcp_proxy.async_proxy import Proxy
 from tcp_proxy.stats import Outcome
-from tests.helpers import TIMEOUT, close, read_until_eof, wait_for_active
 from tests.conftest import EchoServer
+from tests.helpers import TIMEOUT, close, read_until_eof, wait_for_active
 
 MakeProxy = Callable[..., Awaitable[Proxy]]
 Address = tuple[str, int]

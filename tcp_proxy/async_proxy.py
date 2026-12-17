@@ -14,7 +14,7 @@ from tcp_proxy.backend import (
     describe_connect_error,
 )
 from tcp_proxy.forwarding import CHUNK_SIZE
-from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN, BackendPool, Backend
+from tcp_proxy.pool import DEFAULT_BACKEND_COOLDOWN, Backend, BackendPool
 from tcp_proxy.stats import (
     FAILURE_OUTCOMES,
     ConnectionStats,

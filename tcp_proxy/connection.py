@@ -7,7 +7,11 @@ import logging
 import socket
 import time
 
-from tcp_proxy.backend import DEFAULT_CONNECT_TIMEOUT, BackendConnectError, connect_backend
+from tcp_proxy.backend import (
+    DEFAULT_CONNECT_TIMEOUT,
+    BackendConnectError,
+    connect_backend,
+)
 from tcp_proxy.forwarding import relay
 from tcp_proxy.server import Address, ClientHandler
 

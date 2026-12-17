@@ -1,4 +1,5 @@
 
+import asyncio
 import logging
 import queue
 import re
@@ -9,11 +10,10 @@ import subprocess
 import sys
 import threading
 import time
-import asyncio
-
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
 import pytest
 
 from tcp_proxy.cli import FD_OVERHEAD, fd_limit_problem, main

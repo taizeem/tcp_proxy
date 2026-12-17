@@ -1,20 +1,18 @@
 import asyncio
 import logging
-import socket
-import struct
-from collections.abc import Awaitable, Callable
 import os
 import signal
+import socket
+import struct
 import sys
+from collections.abc import Awaitable, Callable
 
 import pytest
 
-from tcp_proxy.async_proxy import Proxy
+from tcp_proxy.async_proxy import Proxy, serve
 from tcp_proxy.stats import Outcome
 from tests.conftest import EchoServer
 from tests.helpers import TIMEOUT, close, read_until_eof, wait_for_active
-
-from tcp_proxy.async_proxy import serve
 
 MakeProxy = Callable[..., Awaitable[Proxy]]
 

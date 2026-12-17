@@ -1,11 +1,12 @@
 import socket
-
-import pytest
 import threading
-from collections.abc import Iterator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
 
+import pytest
+
 from tcp_proxy.async_proxy import Proxy
+
 
 @pytest.fixture
 def unused_port() -> int:

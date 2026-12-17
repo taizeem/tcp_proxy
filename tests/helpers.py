@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 from collections.abc import Callable
+
 from tcp_proxy.async_proxy import Proxy
 
 TIMEOUT = 10  # a failing test should fail, not hang
